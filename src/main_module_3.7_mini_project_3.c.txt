@@ -1,0 +1,292 @@
+#include <stdio.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <driver/gpio.h>
+#include <driver/ledc.h>
+#include <driver/pulse_cnt.h>
+#include <esp_timer.h>
+#include <esp_log.h>
+
+#define SERVO_PIN           1
+#define ENC_A_PIN           5
+#define ENC_B_PIN           6
+#define ENC_SW_PIN          7
+#define BUZZER_PIN          2
+
+#define SERVO_FREQ          50
+#define SERVO_RESOLUTION    LEDC_TIMER_12_BIT
+#define SERVO_TIMER         LEDC_TIMER_0
+#define SERVO_CHANNEL       LEDC_CHANNEL_0
+#define SERVO_PERIOD_US     (1000000 / SERVO_FREQ)
+
+static const int SERVO_MIN_DEG = 10;
+static const int SERVO_MAX_DEG = 170;
+static const int SERVO_MIN_US  = 500;
+static const int SERVO_MAX_US  = 2500;
+#define SERVO_CENTER_DEG    ((10 + 170) / 2)
+
+#define BUZZER_TIMER        LEDC_TIMER_1
+#define BUZZER_CHANNEL      LEDC_CHANNEL_1
+#define BUZZER_FREQ_HZ      2000
+#define BUZZER_DUTY_ON      512
+#define BEEP_MS             80
+
+#define PCNT_LIMIT          1000
+#define COUNTS_PER_DETENT   4
+#define STEP_COARSE_DEG     10
+#define STEP_FINE_DEG       5
+
+#define BTN_DEBOUNCE_US     20000
+#define BTN_LONG_US         1000000
+
+#define LOOP_PERIOD_MS      10
+
+static const char *TAG = "servo_encoder";
+
+static pcnt_unit_handle_t pcnt_unit;
+static int64_t beep_end_us = 0;
+
+typedef enum { BTN_NONE, BTN_SHORT, BTN_LONG } btn_event_t;
+
+typedef struct {
+    bool    raw_prev;
+    bool    stable;
+    int64_t t_edge;
+    int64_t t_pressed;
+    bool    long_sent;
+} btn_t;
+
+static int val_clamp(int value, int val_min, int val_max)
+{
+    if (value < val_min) return val_min;
+    if (value > val_max) return val_max;
+    return value;
+}
+
+static int mad_map(int value, int in_min, int in_max, int out_min, int out_max)
+{
+    if (in_min == in_max) return out_max;
+    value = val_clamp(value, in_min, in_max);
+    return out_min + (value - in_min) * (out_max - out_min) / (in_max - in_min);
+}
+
+static void servo_init(void)
+{
+    ledc_timer_config_t timer_config = {
+        .speed_mode      = LEDC_LOW_SPEED_MODE,
+        .timer_num       = SERVO_TIMER,
+        .duty_resolution = SERVO_RESOLUTION,
+        .freq_hz         = SERVO_FREQ,
+        .clk_cfg         = LEDC_AUTO_CLK
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_config));
+
+    ledc_channel_config_t channel_config = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel    = SERVO_CHANNEL,
+        .timer_sel  = SERVO_TIMER,
+        .intr_type  = LEDC_INTR_DISABLE,
+        .gpio_num   = SERVO_PIN,
+        .duty       = 0,
+        .hpoint     = 0
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel_config));
+}
+
+static void servo_write_angle(int deg)
+{
+    deg = val_clamp(deg, SERVO_MIN_DEG, SERVO_MAX_DEG);
+    int us = mad_map(deg, SERVO_MIN_DEG, SERVO_MAX_DEG, SERVO_MIN_US, SERVO_MAX_US);
+    uint32_t duty = ((uint32_t)us * (1u << SERVO_RESOLUTION)) / SERVO_PERIOD_US;
+
+    ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, SERVO_CHANNEL, duty));
+    ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, SERVO_CHANNEL));
+}
+
+static void buzzer_init(void)
+{
+    ledc_timer_config_t timer_config = {
+        .speed_mode      = LEDC_LOW_SPEED_MODE,
+        .timer_num       = BUZZER_TIMER,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .freq_hz         = BUZZER_FREQ_HZ,
+        .clk_cfg         = LEDC_AUTO_CLK
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&timer_config));
+
+    ledc_channel_config_t channel_config = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel    = BUZZER_CHANNEL,
+        .timer_sel  = BUZZER_TIMER,
+        .intr_type  = LEDC_INTR_DISABLE,
+        .gpio_num   = BUZZER_PIN,
+        .duty       = 0,
+        .hpoint     = 0
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&channel_config));
+}
+
+static void beep_start(int64_t now_us)
+{
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL, BUZZER_DUTY_ON);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL);
+    beep_end_us = now_us + (int64_t)BEEP_MS * 1000;
+}
+
+static void beep_service(int64_t now_us)
+{
+    if (beep_end_us != 0 && now_us >= beep_end_us) {
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL, 0);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL);
+        beep_end_us = 0;
+    }
+}
+
+static void encoder_init(void)
+{
+    pcnt_unit_config_t unit_config = {
+        .low_limit  = -PCNT_LIMIT,
+        .high_limit =  PCNT_LIMIT,
+    };
+    ESP_ERROR_CHECK(pcnt_new_unit(&unit_config, &pcnt_unit));
+
+    pcnt_glitch_filter_config_t filter_config = { .max_glitch_ns = 1000 };
+    ESP_ERROR_CHECK(pcnt_unit_set_glitch_filter(pcnt_unit, &filter_config));
+
+    pcnt_chan_config_t chan_a_config = {
+        .edge_gpio_num  = ENC_A_PIN,
+        .level_gpio_num = ENC_B_PIN,
+    };
+    pcnt_chan_config_t chan_b_config = {
+        .edge_gpio_num  = ENC_B_PIN,
+        .level_gpio_num = ENC_A_PIN,
+    };
+    pcnt_channel_handle_t chan_a, chan_b;
+    ESP_ERROR_CHECK(pcnt_new_channel(pcnt_unit, &chan_a_config, &chan_a));
+    ESP_ERROR_CHECK(pcnt_new_channel(pcnt_unit, &chan_b_config, &chan_b));
+
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chan_a,
+        PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE));
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(chan_a,
+        PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chan_b,
+        PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE));
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(chan_b,
+        PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
+
+    gpio_set_pull_mode(ENC_A_PIN, GPIO_PULLUP_ONLY);
+    gpio_set_pull_mode(ENC_B_PIN, GPIO_PULLUP_ONLY);
+
+    ESP_ERROR_CHECK(pcnt_unit_enable(pcnt_unit));
+    ESP_ERROR_CHECK(pcnt_unit_clear_count(pcnt_unit));
+    ESP_ERROR_CHECK(pcnt_unit_start(pcnt_unit));
+}
+
+static int encoder_read_ticks(void)
+{
+    static int accum = 0;
+    int count = 0;
+
+    pcnt_unit_get_count(pcnt_unit, &count);
+    pcnt_unit_clear_count(pcnt_unit);
+
+    accum += count;
+    int ticks = accum / COUNTS_PER_DETENT;
+    accum -= ticks * COUNTS_PER_DETENT;
+    return ticks;
+}
+
+static void button_init(void)
+{
+    gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << ENC_SW_PIN,
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&cfg));
+}
+
+static btn_event_t button_poll(btn_t *b, int64_t now_us)
+{
+    bool raw = (gpio_get_level(ENC_SW_PIN) == 0);      /* active low */
+
+    if (raw != b->raw_prev) {
+        b->raw_prev = raw;
+        b->t_edge = now_us;
+    }
+
+    if (raw != b->stable && (now_us - b->t_edge) >= BTN_DEBOUNCE_US) {
+        b->stable = raw;
+        if (b->stable) {
+            b->t_pressed = now_us;
+            b->long_sent = false;
+        } else if (!b->long_sent) {
+            return BTN_SHORT;
+        }
+    }
+
+    if (b->stable && !b->long_sent && (now_us - b->t_pressed) >= BTN_LONG_US) {
+        b->long_sent = true;
+        return BTN_LONG;
+    }
+    return BTN_NONE;
+}
+
+void app_main(void)
+{
+    servo_init();
+    buzzer_init();
+    encoder_init();
+    button_init();
+
+    int  angle = SERVO_CENTER_DEG;
+    bool fine_mode = false;
+    btn_t btn = {0};
+
+    servo_write_angle(angle);
+    ESP_LOGI(TAG, "start: angle=%d, step=%d", angle, STEP_COARSE_DEG);
+
+    TickType_t last_wake = xTaskGetTickCount();
+
+    while (1) {
+        int64_t now = esp_timer_get_time();
+
+        int ticks = encoder_read_ticks();
+        if (ticks != 0) {
+            int step    = fine_mode ? STEP_FINE_DEG : STEP_COARSE_DEG;
+            int target  = angle + ticks * step;
+            int clamped = val_clamp(target, SERVO_MIN_DEG, SERVO_MAX_DEG);
+
+            if (clamped != target) {
+                beep_start(now);
+            }
+            if (clamped != angle) {
+                angle = clamped;
+                servo_write_angle(angle);
+                ESP_LOGI(TAG, "angle=%d", angle);
+            }
+        }
+
+        switch (button_poll(&btn, now)) {
+        case BTN_SHORT:
+            fine_mode = !fine_mode;
+            ESP_LOGI(TAG, "step=%d deg", fine_mode ? STEP_FINE_DEG : STEP_COARSE_DEG);
+            break;
+        case BTN_LONG:
+            angle = SERVO_CENTER_DEG;
+            servo_write_angle(angle);
+            ESP_LOGI(TAG, "centered: angle=%d", angle);
+            break;
+        default:
+            break;
+        }
+        
+        beep_service(now);
+
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(LOOP_PERIOD_MS));
+    }
+}
