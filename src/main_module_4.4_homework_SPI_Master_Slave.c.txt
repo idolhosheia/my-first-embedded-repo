@@ -1,0 +1,539 @@
+/**
+ * Модуль 4.4: годинник DS1307 + BME280 на OLED SSD1306 (LVGL), ESP-IDF
+ *
+ *  - шина I2C: SSD1306 (0x3C), DS1307 (0x68), BME280 (0x76/0x77, якщо I2C)
+ *  - BME280_USE_SPI = 1: датчик на окремій шині SPI2 (GPIO10..13)
+ *  - оновлення екрана і лог: годинник при зміні секунди, BME280 раз на секунду
+ */
+#define BME280_USE_SPI   0      /* 0 = I2C, 1 = SPI */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "driver/i2c_master.h"
+#if BME280_USE_SPI
+#include "driver/spi_master.h"
+#endif
+#include "esp_check.h"
+#include "esp_lcd_io_i2c.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_ssd1306.h"
+#include "esp_log.h"
+#include "esp_lvgl_port.h"
+#include "esp_rom_sys.h"
+#include "esp_timer.h"
+#include "lvgl.h"
+#include "bme280.h"
+
+static const char *TAG = "APP";
+
+/* ============================ Налаштування ============================ */
+/* I2C */
+#define I2C_PORT             I2C_NUM_0
+#define PIN_SDA              GPIO_NUM_6
+#define PIN_SCL              GPIO_NUM_7
+#define I2C_FREQ_HZ          100000      /* DS1307 максимум 100 кГц */
+#define I2C_TIMEOUT_MS       100
+#define I2C_PROBE_TIMEOUT_MS 50
+
+/* Дисплей */
+#define OLED_ADDR            0x3C
+#define OLED_W               128
+#define OLED_H               64
+#define UI_LINES             4
+#define UI_LINE_H            16          /* шрифт 14 px => рядок 16 px */
+#define LVGL_TASK_STACK      6144
+#define DEG                  "\xC2\xB0"  /* знак ° у UTF-8 */
+
+/* DS1307 */
+#define DS1307_ADDR          0x68
+#define DS1307_REG_SEC       0x00
+#define DS1307_CH_BIT        0x80
+#define RTC_ERR_HALTED       ((esp_err_t)0x7F01)   /* власний код: годинник зупинений */
+#define RTC_BUILD_DELAY_S    20          /* орієнтовний час від збірки до запуску */
+
+/* BME280 */
+#define BME_ADDR_LOW         0x76        /* SDO -> GND */
+#define BME_ADDR_HIGH        0x77        /* SDO -> VDD */
+#define PRESS_MIN_HPA        300.0f      /* межі правдоподібності тиску */
+#define PRESS_MAX_HPA        1100.0f
+#if BME280_USE_SPI
+#define BME_SPI_HOST         SPI2_HOST
+#define PIN_SPI_SCLK         GPIO_NUM_12
+#define PIN_SPI_MOSI         GPIO_NUM_11
+#define PIN_SPI_MISO         GPIO_NUM_13
+#define PIN_BME_CS           GPIO_NUM_10
+#define BME_SPI_FREQ_HZ      1000000
+#endif
+
+/* Періоди оновлення */
+#define UI_PERIOD_MS         200         /* як часто перевіряємо годинник */
+#define ENV_PERIOD_US        1000000LL   /* BME280: раз на секунду */
+
+/* ================================ Типи ================================ */
+typedef struct {
+    float temp_c;
+    float rh;
+    float press_hpa;
+    bool  valid;
+} env_t;
+
+typedef struct {
+    i2c_master_bus_handle_t i2c_bus;
+    i2c_master_dev_handle_t rtc;
+    struct bme280_dev       bme;
+    bool                    bme_ok;
+#if BME280_USE_SPI
+    spi_device_handle_t     bme_spi;
+#else
+    i2c_master_dev_handle_t bme_i2c;
+#endif
+    struct {
+        lv_obj_t *time;
+        lv_obj_t *date;
+        lv_obj_t *env;      /* T і RH */
+        lv_obj_t *press;    /* P */
+    } ui;
+} app_t;
+
+static app_t g;             /* єдиний глобальний стан застосунку */
+
+/* ============================== Шина I2C ============================== */
+static esp_err_t i2c_bus_init(void)
+{
+    const i2c_master_bus_config_t cfg = {
+        .i2c_port = I2C_PORT,
+        .sda_io_num = PIN_SDA,
+        .scl_io_num = PIN_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    return i2c_new_master_bus(&cfg, &g.i2c_bus);
+}
+
+/* =============================== DS1307 =============================== */
+static inline uint8_t bcd2bin(uint8_t v) { return (uint8_t)((v >> 4) * 10 + (v & 0x0F)); }
+static inline uint8_t bin2bcd(uint8_t v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
+
+static esp_err_t rtc_write_time(const struct tm *t)
+{
+    const uint8_t buf[8] = {
+        DS1307_REG_SEC,
+        (uint8_t)(bin2bcd(t->tm_sec) & ~DS1307_CH_BIT),   /* CH = 0: годинник іде */
+        bin2bcd(t->tm_min),
+        bin2bcd(t->tm_hour),                              /* 24-годинний режим */
+        bin2bcd(t->tm_wday + 1),
+        bin2bcd(t->tm_mday),
+        bin2bcd(t->tm_mon + 1),
+        bin2bcd(t->tm_year - 100),                        /* 2000..2099 */
+    };
+    return i2c_master_transmit(g.rtc, buf, sizeof(buf), I2C_TIMEOUT_MS);
+}
+
+/* Повертає RTC_ERR_HALTED, якщо годинник зупинений, і ESP_ERR_INVALID_RESPONSE,
+ * якщо з регістрів прочитано сміття */
+static esp_err_t rtc_read_time(struct tm *t)
+{
+    if (g.rtc == NULL) return ESP_ERR_INVALID_STATE;
+
+    const uint8_t reg = DS1307_REG_SEC;
+    uint8_t d[7];
+    esp_err_t err = i2c_master_transmit_receive(g.rtc, &reg, 1, d, sizeof(d), I2C_TIMEOUT_MS);
+    if (err != ESP_OK) return err;
+    if (d[0] & DS1307_CH_BIT) return RTC_ERR_HALTED;
+
+    memset(t, 0, sizeof(*t));
+    t->tm_sec  = bcd2bin(d[0] & 0x7F);
+    t->tm_min  = bcd2bin(d[1] & 0x7F);
+    t->tm_hour = bcd2bin(d[2] & 0x3F);
+    t->tm_mday = bcd2bin(d[4] & 0x3F);
+    t->tm_mon  = bcd2bin(d[5] & 0x1F) - 1;
+    t->tm_year = bcd2bin(d[6]) + 100;
+
+    if (t->tm_sec > 59 || t->tm_min > 59 || t->tm_hour > 23 ||
+        t->tm_mday < 1 || t->tm_mday > 31 || t->tm_mon < 0 || t->tm_mon > 11) {
+        return ESP_ERR_INVALID_RESPONSE;
+    }
+
+    struct tm tmp = *t;                 /* день тижня обчислюємо самі */
+    tmp.tm_isdst = -1;
+    mktime(&tmp);
+    t->tm_wday = tmp.tm_wday;
+    t->tm_yday = tmp.tm_yday;
+    return ESP_OK;
+}
+
+/* Час збірки + поправка на прошивку; використовується, якщо годинник зупинений */
+static void rtc_set_from_build_time(void)
+{
+    static const char *const months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    char mon[4] = {0};
+    int d, y, hh, mm, ss;
+    sscanf(__DATE__, "%3s %d %d", mon, &d, &y);
+    sscanf(__TIME__, "%d:%d:%d", &hh, &mm, &ss);
+
+    struct tm t = {
+        .tm_sec = ss, .tm_min = mm, .tm_hour = hh,
+        .tm_mday = d, .tm_mon = (int)((strstr(months, mon) - months) / 3),
+        .tm_year = y - 1900, .tm_isdst = -1,
+    };
+    time_t ts = mktime(&t) + RTC_BUILD_DELAY_S;
+    localtime_r(&ts, &t);
+
+    if (rtc_write_time(&t) == ESP_OK) {
+        ESP_LOGW(TAG, "RTC був зупинений, встановлено час збірки (+%d с): %s %s",
+                 RTC_BUILD_DELAY_S, __DATE__, __TIME__);
+    } else {
+        ESP_LOGE(TAG, "Не вдалося записати час у DS1307");
+    }
+}
+
+static void rtc_init(void)
+{
+    const i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address  = DS1307_ADDR,
+        .scl_speed_hz    = I2C_FREQ_HZ,
+    };
+    if (i2c_master_bus_add_device(g.i2c_bus, &cfg, &g.rtc) != ESP_OK) {
+        ESP_LOGE(TAG, "DS1307: не вдалося додати пристрій на шину");
+        g.rtc = NULL;
+        return;
+    }
+    struct tm t;
+    esp_err_t err = rtc_read_time(&t);
+    if (err == RTC_ERR_HALTED) {
+        rtc_set_from_build_time();
+    } else if (err != ESP_OK) {
+        ESP_LOGE(TAG, "DS1307 не відповідає: %s", esp_err_to_name(err));
+    }
+}
+
+/* =============================== BME280 =============================== */
+/* Callback-и для драйвера Bosch (однакові імена для I2C і SPI) */
+#if BME280_USE_SPI
+static BME280_INTF_RET_TYPE bme_read_cb(uint8_t reg, uint8_t *data, uint32_t len, void *intf)
+{
+    spi_transaction_t t = {
+        .cmd = reg,                         /* біт читання виставляє сам драйвер */
+        .length = len * 8,
+        .rxlength = len * 8,
+        .rx_buffer = data,
+    };
+    return (spi_device_polling_transmit((spi_device_handle_t)intf, &t) == ESP_OK)
+               ? BME280_INTF_RET_SUCCESS : BME280_E_COMM_FAIL;
+}
+
+static BME280_INTF_RET_TYPE bme_write_cb(uint8_t reg, const uint8_t *data, uint32_t len, void *intf)
+{
+    spi_transaction_t t = {
+        .cmd = reg,
+        .length = len * 8,
+        .tx_buffer = data,
+    };
+    return (spi_device_polling_transmit((spi_device_handle_t)intf, &t) == ESP_OK)
+               ? BME280_INTF_RET_SUCCESS : BME280_E_COMM_FAIL;
+}
+#else
+static BME280_INTF_RET_TYPE bme_read_cb(uint8_t reg, uint8_t *data, uint32_t len, void *intf)
+{
+    esp_err_t err = i2c_master_transmit_receive((i2c_master_dev_handle_t)intf,
+                                                &reg, 1, data, len, I2C_TIMEOUT_MS);
+    return (err == ESP_OK) ? BME280_INTF_RET_SUCCESS : BME280_E_COMM_FAIL;
+}
+
+static BME280_INTF_RET_TYPE bme_write_cb(uint8_t reg, const uint8_t *data, uint32_t len, void *intf)
+{
+    uint8_t buf[32];                        /* адреса регістра + дані одним пакетом */
+    if (len > sizeof(buf) - 1) return BME280_E_INVALID_LEN;
+    buf[0] = reg;
+    memcpy(&buf[1], data, len);
+    esp_err_t err = i2c_master_transmit((i2c_master_dev_handle_t)intf, buf, len + 1, I2C_TIMEOUT_MS);
+    return (err == ESP_OK) ? BME280_INTF_RET_SUCCESS : BME280_E_COMM_FAIL;
+}
+#endif
+
+/* Драйвер викликає затримку лише під час ініціалізації (кілька мс) */
+static void bme_delay_cb(uint32_t period_us, void *intf)
+{
+    (void)intf;
+    esp_rom_delay_us(period_us);
+}
+
+/* Підключення до шини (залежить від інтерфейсу) */
+static esp_err_t bme_attach(void)
+{
+#if BME280_USE_SPI
+    const spi_bus_config_t bus = {
+        .mosi_io_num = PIN_SPI_MOSI,
+        .miso_io_num = PIN_SPI_MISO,
+        .sclk_io_num = PIN_SPI_SCLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = 32,
+    };
+    ESP_RETURN_ON_ERROR(spi_bus_initialize(BME_SPI_HOST, &bus, SPI_DMA_DISABLED), TAG, "spi bus");
+
+    const spi_device_interface_config_t dev = {
+        .command_bits = 8,                  /* перший байт = адреса регістра */
+        .mode = 0,
+        .clock_speed_hz = BME_SPI_FREQ_HZ,
+        .spics_io_num = PIN_BME_CS,
+        .queue_size = 1,
+    };
+    ESP_RETURN_ON_ERROR(spi_bus_add_device(BME_SPI_HOST, &dev, &g.bme_spi), TAG, "spi dev");
+    g.bme.intf = BME280_SPI_INTF;
+    g.bme.intf_ptr = g.bme_spi;
+#else
+    uint8_t addr = BME_ADDR_LOW;            /* автовизначення адреси 0x76 / 0x77 */
+    if (i2c_master_probe(g.i2c_bus, BME_ADDR_LOW, I2C_PROBE_TIMEOUT_MS) != ESP_OK) {
+        addr = BME_ADDR_HIGH;
+    }
+    ESP_LOGI(TAG, "BME280 (I2C) адреса: 0x%02X", addr);
+
+    const i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = I2C_FREQ_HZ,
+    };
+    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(g.i2c_bus, &cfg, &g.bme_i2c), TAG, "bme dev");
+    g.bme.intf = BME280_I2C_INTF;
+    g.bme.intf_ptr = g.bme_i2c;
+#endif
+    g.bme.read = bme_read_cb;
+    g.bme.write = bme_write_cb;
+    g.bme.delay_us = bme_delay_cb;
+    return ESP_OK;
+}
+
+static esp_err_t bme_init(void)
+{
+    ESP_RETURN_ON_ERROR(bme_attach(), TAG, "bme attach");
+
+    int8_t rslt = bme280_init(&g.bme);
+    if (rslt != BME280_OK) {
+        ESP_LOGE(TAG, "bme280_init: помилка %d (chip_id=0x%02X, очікується 0x60)",
+                 rslt, g.bme.chip_id);
+        return ESP_FAIL;
+    }
+
+    /* Нормальний режим: датчик міряє сам, читання не потребує очікування.
+     * Standby 500 мс зменшує самонагрів датчика. */
+    const struct bme280_settings st = {
+        .osr_h = BME280_OVERSAMPLING_1X,
+        .osr_p = BME280_OVERSAMPLING_1X,
+        .osr_t = BME280_OVERSAMPLING_1X,
+        .filter = BME280_FILTER_COEFF_OFF,
+        .standby_time = BME280_STANDBY_TIME_500_MS,
+    };
+    rslt = bme280_set_sensor_settings(BME280_SEL_ALL_SETTINGS, &st, &g.bme);
+    if (rslt == BME280_OK) {
+        rslt = bme280_set_sensor_mode(BME280_POWERMODE_NORMAL, &g.bme);
+    }
+    if (rslt != BME280_OK) {
+        ESP_LOGE(TAG, "BME280: помилка налаштування %d", rslt);
+        return ESP_FAIL;
+    }
+    
+        uint8_t regs[4];                           /* 0xF2..0xF5: ctrl_hum, status, ctrl_meas, config */
+    if (bme280_get_regs(0xF2, regs, sizeof(regs), &g.bme) == BME280_OK) {
+        ESP_LOGI(TAG, "BME280 регістри: ctrl_hum=0x%02X ctrl_meas=0x%02X config=0x%02X "
+                      "(очікується 0x01, 0x27, 0x80)", regs[0], regs[2], regs[3]);
+    }
+    ESP_LOGI(TAG, "BME280 готовий (chip_id=0x%02X)", g.bme.chip_id);
+    return ESP_OK;
+}
+
+/* Одиниці залежать від налаштувань драйвера (як у прикладі Bosch) */
+static esp_err_t bme_read(env_t *out)
+{
+    out->valid = false;
+    if (!g.bme_ok) return ESP_ERR_INVALID_STATE;
+
+    struct bme280_data d;
+    if (bme280_get_sensor_data(BME280_ALL, &d, &g.bme) != BME280_OK) return ESP_FAIL;
+    ESP_LOGI(TAG, "raw: T=%.2f P=%.2f H=%.2f",
+             (double)d.temperature, (double)d.pressure, (double)d.humidity);
+
+#if defined(BME280_FLOAT_ENABLE) || defined(BME280_DOUBLE_ENABLE)
+    out->temp_c    = (float)d.temperature;            /* °C */
+    out->press_hpa = 0.01f * (float)d.pressure;       /* Па -> гПа */
+    out->rh        = (float)d.humidity;               /* %RH */
+#else
+    out->temp_c = 0.01f * (float)d.temperature;
+#if defined(BME280_64BIT_ENABLE)
+    out->press_hpa = 0.0001f * (float)d.pressure;
+#else
+    out->press_hpa = 0.01f * (float)d.pressure;
+#endif
+    out->rh = (float)d.humidity / 1024.0f;
+#endif
+
+    if (out->press_hpa < PRESS_MIN_HPA || out->press_hpa > PRESS_MAX_HPA) {
+        return ESP_ERR_INVALID_RESPONSE;                /* хибний масштаб або поганий зв'язок */
+    }
+    out->valid = true;
+    return ESP_OK;
+}
+
+/* ============================== Дисплей/UI ============================ */
+static esp_err_t display_init(void)
+{
+    /* Канал вводу/виводу esp_lcd поверх I2C */
+    esp_lcd_panel_io_handle_t io = NULL;
+    const esp_lcd_panel_io_i2c_config_t io_cfg = {
+        .dev_addr = OLED_ADDR,
+        .scl_speed_hz = I2C_FREQ_HZ,
+        .control_phase_bytes = 1,       /* керуючий байт 0x00 / 0x40 */
+        .dc_bit_offset = 6,             /* біт D/C у керуючому байті SSD1306 */
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+    };
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(g.i2c_bus, &io_cfg, &io), TAG, "panel io");
+
+    /* Драйвер контролера SSD1306 */
+    esp_lcd_panel_handle_t panel = NULL;
+    esp_lcd_panel_ssd1306_config_t ssd_cfg = { .height = OLED_H };
+    const esp_lcd_panel_dev_config_t panel_cfg = {
+        .bits_per_pixel = 1,
+        .reset_gpio_num = -1,           /* апаратного RESET немає */
+        .vendor_config = &ssd_cfg,
+    };
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_ssd1306(io, &panel_cfg, &panel), TAG, "ssd1306");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "reset");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "init");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "on");
+
+    /* LVGL: окрема задача, монохромний дисплей */
+    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_cfg.task_stack = LVGL_TASK_STACK;   /* snprintf з float потребує стеку */
+    ESP_RETURN_ON_ERROR(lvgl_port_init(&lvgl_cfg), TAG, "lvgl init");
+
+    const lvgl_port_display_cfg_t disp_cfg = {
+        .io_handle = io,
+        .panel_handle = panel,
+        .buffer_size = OLED_W * OLED_H,
+        .double_buffer = true,
+        .hres = OLED_W,
+        .vres = OLED_H,
+        .monochrome = true,
+        .rotation = { .swap_xy = false, .mirror_x = false, .mirror_y = false },
+    };
+    lv_disp_t *disp = lvgl_port_add_disp(&disp_cfg);
+    ESP_RETURN_ON_FALSE(disp, ESP_FAIL, TAG, "add disp");
+
+    /* Чотири мітки в стовпчик */
+    static const char *const placeholders[UI_LINES] = {
+        "--:--:--", "--- --.--.----", "T:--.-" DEG "C RH:--%", "P:---- hPa"
+    };
+    lv_obj_t **const labels[UI_LINES] = { &g.ui.time, &g.ui.date, &g.ui.env, &g.ui.press };
+
+    lvgl_port_lock(0);
+    lv_obj_t *scr = lv_disp_get_scr_act(disp);
+    for (int i = 0; i < UI_LINES; i++) {
+        *labels[i] = lv_label_create(scr);
+        lv_obj_set_style_text_font(*labels[i], &lv_font_montserrat_14, 0);
+        lv_obj_align(*labels[i], LV_ALIGN_TOP_LEFT, 0, i * UI_LINE_H);
+        lv_label_set_text(*labels[i], placeholders[i]);
+    }
+    lvgl_port_unlock();
+    return ESP_OK;
+}
+
+/* Функції ui_* викликаються лише з таймера LVGL (блокування вже взято) */
+static void ui_show_clock(const struct tm *t)
+{
+    char l_time[16], l_date[24];
+    strftime(l_time, sizeof(l_time), "%H:%M:%S", t);      /* 15:33:59 */
+    strftime(l_date, sizeof(l_date), "%a %d.%m.%Y", t);   /* Sat 14.02.2026 */
+    lv_label_set_text(g.ui.time, l_time);
+    lv_label_set_text(g.ui.date, l_date);
+    ESP_LOGI(TAG, "Час: %s | Дата: %s", l_time, l_date);
+}
+
+static void ui_show_clock_error(const char *reason)
+{
+    lv_label_set_text(g.ui.time, "--:--:--");
+    lv_label_set_text(g.ui.date, reason);
+    ESP_LOGW(TAG, "Час: --:--:-- | %s", reason);
+}
+
+static void ui_show_env(const env_t *env)
+{
+    char l_env[32], l_press[24];
+    if (env->valid) {
+        snprintf(l_env, sizeof(l_env), "T:%.1f" DEG "C RH:%.0f%%", env->temp_c, env->rh);
+        snprintf(l_press, sizeof(l_press), "P:%.0f hPa", env->press_hpa);
+    } else {
+        snprintf(l_env, sizeof(l_env), "T:Err RH:Err");
+        snprintf(l_press, sizeof(l_press), "P:Err");
+    }
+    lv_label_set_text(g.ui.env, l_env);
+    lv_label_set_text(g.ui.press, l_press);
+    ESP_LOGI(TAG, "BME280: %s | %s", l_env, l_press);
+}
+
+/* ======================= Періодичне оновлення ======================== */
+/* Викликається з задачі LVGL кожні UI_PERIOD_MS; delay() не використовується */
+static void update_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    static int     last_sec    = -1;
+    static int64_t next_env_us = 0;
+    static bool    rtc_failed  = false;
+
+    /* 1. Годинник: оновлюємо при зміні секунди */
+    struct tm now;
+    const esp_err_t err = rtc_read_time(&now);
+    if (err == ESP_OK) {
+        if (rtc_failed) {
+            ESP_LOGI(TAG, "RTC знову відповідає");
+            rtc_failed = false;
+        }
+        if (now.tm_sec != last_sec) {
+            last_sec = now.tm_sec;
+            ui_show_clock(&now);
+        }
+    } else if (!rtc_failed) {                  /* помилку логуємо один раз */
+        rtc_failed = true;
+        ESP_LOGE(TAG, "Помилка читання RTC: %s",
+                 (err == RTC_ERR_HALTED) ? "годинник зупинений" : esp_err_to_name(err));
+        ui_show_clock_error((err == RTC_ERR_HALTED) ? "RTC stopped" : "RTC Err");
+    }
+
+    /* 2. BME280: раз на секунду за міткою часу */
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us >= next_env_us) {
+        next_env_us = now_us + ENV_PERIOD_US;
+                env_t env;
+        const esp_err_t e = bme_read(&env);
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "BME280: читання не вдалось: %s", esp_err_to_name(e));
+        }
+        ui_show_env(&env);
+    }
+}
+
+/* ================================ main ================================ */
+void app_main(void)
+{
+    ESP_ERROR_CHECK(i2c_bus_init());
+    ESP_ERROR_CHECK(display_init());
+
+    rtc_init();                                /* DS1307 (за потреби виставляє час) */
+
+    g.bme_ok = (bme_init() == ESP_OK);
+    if (!g.bme_ok) {
+        ESP_LOGE(TAG, "BME280 недоступний, на екрані буде Err");
+    }
+
+    lvgl_port_lock(0);
+    lv_timer_t *t = lv_timer_create(update_cb, UI_PERIOD_MS, NULL);
+    lv_timer_ready(t);                         /* перший виклик одразу */
+    lvgl_port_unlock();
+}

@@ -1,0 +1,12 @@
+# Flash 16 МБ
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# LVGL для монохромного OLED (1 біт на піксель)
+CONFIG_LV_COLOR_DEPTH_1=y
+CONFIG_LV_FONT_MONTSERRAT_14=y
+
+# Стек головної задачі: printf з float і ESP_LOG
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144
+
+# Не збирати приклади LVGL (швидша збірка)
+CONFIG_LV_BUILD_EXAMPLES=n
