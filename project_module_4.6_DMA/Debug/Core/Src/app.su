@@ -1,0 +1,4 @@
+../Core/Src/app.c:17:13:I2C_ScanBus	16	static
+../Core/Src/app.c:34:13:Display_ShowScanResults	8	static
+../Core/Src/app.c:66:6:setup	8	static
+../Core/Src/app.c:79:6:loop	8	static
