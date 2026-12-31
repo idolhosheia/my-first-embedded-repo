@@ -1,0 +1,8 @@
+../Core/Src/main.c:71:13:gpio_init_regs	4	static
+../Core/Src/main.c:94:13:timebase_init_regs	4	static
+../Core/Src/main.c:105:24:ticks	4	static
+../Core/Src/main.c:110:20:led_toggle	4	static
+../Core/Src/main.c:116:23:button_pressed	4	static
+../Core/Src/main.c:127:5:main	32	static
+../Core/Src/main.c:198:6:SystemClock_Config	88	static
+../Core/Src/main.c:243:6:Error_Handler	4	static,ignoring_inline_asm
